@@ -1,5 +1,5 @@
 # Kids' music artist blocklist — one artist per line (case-insensitive).
-# These artists (and any Last.fm-tagged children's/nursery/kids acts) are
+# These artists (and MusicBrainz-tagged children's/nursery/kids acts) are
 # dropped from expansion AND stripped from the taste signal, so your kids'
 # listening never skews recommendations. Edit anytime; re-read each loop.
 Little Angel

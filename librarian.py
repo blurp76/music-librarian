@@ -4,18 +4,13 @@ Music Librarian — self-hosted, taste-driven, resumable FLAC-preferred auto-fil
 
 Runs entirely on the Unraid box (no Claude/browser dependency). Seeds from what the
 household actually plays (Navidrome + Plex/Plexamp play counts, YouTube Music Takeout
-history), expands via Last.fm (taste-weighted exploitation + horizon exploration), and
+history), expands via ListenBrainz and MusicBrainz, and
 downloads through the existing Soulbeet API using a FLAC-preferred /
 high-quality-lossy-fallback ladder. State lives in SQLite so restarts resume exactly
 where they left off.
 
-Two recommendation sources, deliberately split by what each is actually good at:
-  * Last.fm     -- DISCOVERY ("who else might I like"): getSimilar / tag.getTopAlbums.
-                   MusicBrainz has no similarity data at all, so this can't be replaced.
-  * MusicBrainz -- DISCOGRAPHY ("what exactly did this artist release"), for favorited
-                   artists. Last.fm's getTopAlbums has no release dates and no release
-                   types, so it can neither detect a new release nor exclude a live
-                   bootleg -- it is structurally unable to do this job.
+ListenBrainz supplies popular releases and similar artists; MusicBrainz supplies
+artist tags, tag-based discovery and canonical discographies for favorites.
 """
 
 import collections
@@ -77,14 +72,8 @@ LOSSY_MIN_SCORE = float(os.environ.get("LOSSY_MIN_SCORE", "0.55"))  # ~clean 320
 # backend only reports the extension. Bitrate is the discriminator -- ALAC runs
 # ~600-900 kbps, AAC caps ~320. Anything at/above this is treated as ALAC.
 ALAC_MIN_KBPS = float(os.environ.get("ALAC_MIN_KBPS", "500"))
-# Verified against real Last.fm data (2026-07): the tag Last.fm actually uses is the
-# bare "childrens" -- NOT "childrens music"/"children". That gap let Bluey (tagged
-# australian/cartoon/soundtrack/pop/childrens) through as a top-5 taste artist.
-# Deliberately NOT included: "cartoon" (would also catch Gorillaz et al) and
-# "novelty" (too broad). Artists with no kids tag at all -- Parry Gripp
-# (comedy/novelty), Ms Rachel (no tags whatsoever) -- are uncatchable by tags;
-# exclude.txt is the real defense. Last.fm tags are user-generated and troll-infested
-# (Cocomelon is tagged "goregrind"), so only the leading tags are weighed.
+# Tags are community-generated and may be absent or misleading; exclude.txt remains
+# the reliable defense for artists not identified by their leading tags.
 KIDS_TAGS = {"childrens", "children's", "children", "childrens music",
              "children's music", "kids", "kids music", "kids tv", "kid's music",
              "nursery", "nursery rhyme", "nursery rhymes", "lullaby", "lullabies"}
@@ -100,8 +89,8 @@ LOG_RING = collections.deque(maxlen=500)
 
 def scrub_secrets(msg):
     """Strip credentials out of anything headed for the log. requests embeds the full
-    URL in its exception messages, which carries the Last.fm api_key, the Subsonic
-    auth token/salt, and the Tautulli apikey.
+    URL in its exception messages, which can carry API keys, the Subsonic auth
+    token/salt, and the Tautulli apikey.
 
     Applied inside log() rather than at call sites: it was previously called at exactly
     one of them, so every Navidrome failure path was still logging u=/t=/s= in the
@@ -143,7 +132,7 @@ def load_secrets():
     announced = False
     while True:
         s = _parse_env_file(SECRETS_ENV)
-        missing = [k for k in ("LASTFM_API_KEY", "SOULBEET_USER", "SOULBEET_PASS") if not s.get(k)]
+        missing = [k for k in ("SOULBEET_USER", "SOULBEET_PASS") if not s.get(k)]
         if not missing:
             return s
         if not announced:
@@ -222,7 +211,8 @@ def db_connect():
             name TEXT PRIMARY KEY,      -- normalized artist name
             display TEXT,
             weight REAL DEFAULT 0,      -- taste weight (play count derived)
-            expanded_at INTEGER DEFAULT 0
+            expanded_at INTEGER DEFAULT 0,
+            retry_at INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS candidates (
             key TEXT PRIMARY KEY,       -- normalized 'artist|album' or 'artist|track'
@@ -234,7 +224,7 @@ def db_connect():
         );
         CREATE TABLE IF NOT EXISTS artist_tags (
             name TEXT PRIMARY KEY,      -- normalized artist name
-            tags TEXT,                  -- json list of lowercase Last.fm tags
+            tags TEXT,                  -- json list of lowercase MusicBrainz tags
             checked_at INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
@@ -303,6 +293,7 @@ def _migrate(conn):
         return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
 
     for table, name, decl in (
+        ("artists_seen", "retry_at", "INTEGER DEFAULT 0"),
         ("candidates", "fmt", "TEXT"),
         ("candidates", "kbps", "INTEGER"),
         # Favorites must outrank the exploration crawl, or a full discography would
@@ -344,17 +335,38 @@ class State:
 
     def mark_expanded(self, name):
         with self.lock:
-            self.conn.execute("UPDATE artists_seen SET expanded_at=? WHERE name=?",
+            self.conn.execute("UPDATE artists_seen SET expanded_at=?, retry_at=0 WHERE name=?",
                               (int(time.time()), norm(name)))
+            self.conn.commit()
+
+    def defer_artist(self, name):
+        with self.lock:
+            self.conn.execute("UPDATE artists_seen SET retry_at=? WHERE name=?",
+                              (int(time.time()) + 3600, norm(name)))
             self.conn.commit()
 
     def unexpanded_artists(self, limit=50):
         with self.lock:
             rows = self.conn.execute(
-                "SELECT display, weight FROM artists_seen WHERE expanded_at=0 "
-                "ORDER BY weight DESC, name ASC LIMIT ?", (limit,)
+                "SELECT display, weight FROM artists_seen WHERE expanded_at=0 AND retry_at<=? "
+                "ORDER BY weight DESC, name ASC LIMIT ?", (int(time.time()), limit)
             ).fetchall()
         return rows
+
+    def prepare_discovery(self):
+        with self.lock:
+            if self.conn.execute(
+                    "SELECT 1 FROM meta WHERE k='listenbrainz_discovery_v1'").fetchone():
+                return
+            self.conn.execute("DELETE FROM artist_tags")
+            cur = self.conn.execute(
+                "UPDATE artists_seen SET expanded_at=0, retry_at=0 WHERE expanded_at!=0")
+            self.conn.execute(
+                "INSERT INTO meta(k,v) VALUES('listenbrainz_discovery_v1',?)",
+                (str(int(time.time())),))
+            self.conn.commit()
+        log(f"Discovery: reset {cur.rowcount} previously expanded artist(s) for "
+            "MusicBrainz/ListenBrainz; existing candidates are preserved")
 
     def add_candidate(self, artist, album, kind, priority=0):
         """Returns True only if this is a brand-new candidate.
@@ -419,7 +431,7 @@ class State:
         return dict(rows)
 
     def get_tags(self, name):
-        """Cached Last.fm tags, or None if never successfully fetched."""
+        """Cached MusicBrainz tags, or None if never successfully fetched."""
         with self.lock:
             r = self.conn.execute("SELECT tags FROM artist_tags WHERE name=?",
                                   (norm(name),)).fetchone()
@@ -935,16 +947,7 @@ def youtube_music_weights(half_life_days):
 # MusicBrainz — canonical discography for favorited artists
 # ----------------------------------------------------------------------------
 class MusicBrainz:
-    """Discography source for favorites. Deliberately NOT a Last.fm replacement.
-
-    Last.fm answers "who else might I like" (getSimilar), which MusicBrainz cannot do
-    at all. MusicBrainz answers "what exactly did this artist release" -- with release
-    dates and release types -- which Last.fm cannot do at all: getTopAlbums returns
-    neither, so it can't spot a new release or filter out a live bootleg.
-
-    Verified against Glass Animals (2026-07): 75 release-groups, of which exactly 7 are
-    real Albums/EPs. The other 68 are remix singles, live broadcasts, and compilations.
-    """
+    """Canonical artist metadata, tags and release groups."""
     BASE = "https://musicbrainz.org/ws/2"
     MIN_INTERVAL = 1.1          # MusicBrainz enforces 1 req/sec, strictly.
 
@@ -1043,57 +1046,108 @@ def keep_release_group(rg, cfg):
 
 
 # ----------------------------------------------------------------------------
-# Last.fm — recommendation engine
+# ListenBrainz and MusicBrainz discovery
 # ----------------------------------------------------------------------------
-class LastFM:
-    BASE = "http://ws.audioscrobbler.com/2.0/"
+class DiscoveryError(Exception):
+    pass
 
-    def __init__(self, api_key):
-        self.key = api_key
+
+class Discovery:
+    BASE = "https://api.listenbrainz.org/1"
+
+    def __init__(self, musicbrainz, user_agent):
+        self.mb = musicbrainz
+        self.ua = user_agent
         self.lock = threading.Lock()
         self.last = 0
 
-    def _get(self, method, **params):
-        params.update({"method": method, "api_key": self.key, "format": "json"})
-        with self.lock:  # gentle rate limit (~4 req/s)
+    def _listenbrainz(self, path, expected, **params):
+        with self.lock:
             dt = time.time() - self.last
-            if dt < 0.25:
-                time.sleep(0.25 - dt)
+            if dt < 0.5:
+                time.sleep(0.5 - dt)
             self.last = time.time()
         try:
-            r = requests.get(self.BASE, params=params, timeout=30)
+            r = requests.get(f"{self.BASE}/{path}", params=params, timeout=90,
+                             headers={"User-Agent": self.ua})
+            if r.status_code == 204:
+                log(f"ListenBrainz {path}: no data")
+                return expected()
             r.raise_for_status()
-            return r.json()
-        except Exception as e:
-            # requests puts the full request URL in the exception -- which includes
-            # api_key=... Scrub it so the key never lands in docker logs.
-            log(f"Last.fm {method} failed: {scrub_secrets(e)}")
-            return {}
+            data = r.json()
+        except (requests.RequestException, ValueError) as e:
+            raise DiscoveryError(f"ListenBrainz {path} failed: {e}") from e
+        if not isinstance(data, expected):
+            raise DiscoveryError(f"ListenBrainz {path}: unexpected response format")
+        return data
 
-    def similar(self, artist, limit=30):
-        d = self._get("artist.getSimilar", artist=artist, limit=limit)
-        return [a["name"] for a in d.get("similarartists", {}).get("artist", [])]
+    def resolve_artist(self, artist):
+        mbid, note = self.mb.resolve_mbid(artist)
+        if not mbid:
+            raise DiscoveryError(f"MusicBrainz artist '{artist}': {note}")
+        return mbid
 
-    def top_albums(self, artist, limit=10):
-        d = self._get("artist.getTopAlbums", artist=artist, limit=limit)
-        out = []
-        for al in d.get("topalbums", {}).get("album", []):
-            name = al.get("name")
-            if name and name.lower() not in ("(null)", "null"):
-                out.append(name)
-        return out
+    def top_albums(self, mbid, limit=10):
+        rows = self._listenbrainz(
+            f"popularity/top-release-groups-for-artist/{mbid}", list)
+        if not rows:
+            log(f"ListenBrainz: no popular releases for {mbid}; using MusicBrainz discography")
+            releases = self.mb.release_groups(mbid)
+            if releases is None:
+                raise DiscoveryError(f"MusicBrainz: could not retrieve releases for {mbid}")
+            rows = [{"release_group": {"name": r.get("title")}} for r in releases
+                    if r.get("title") and r.get("primary-type") in ("Album", "EP")]
+        names = []
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("release_group"), dict):
+                raise DiscoveryError("ListenBrainz: invalid release group in response")
+            name = row["release_group"].get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise DiscoveryError("ListenBrainz: release group has no name")
+            if norm(name) not in seen:
+                names.append(name)
+                seen.add(norm(name))
+                if len(names) >= limit:
+                    break
+        return names
 
-    def top_tracks(self, artist, limit=10):
-        d = self._get("artist.getTopTracks", artist=artist, limit=limit)
-        return [t["name"] for t in d.get("toptracks", {}).get("track", [])]
+    def similar(self, mbid, limit=30):
+        groups = self._listenbrainz(
+            f"lb-radio/artist/{mbid}", dict, mode="easy",
+            max_similar_artists=limit, max_recordings_per_artist=1,
+            pop_begin=0, pop_end=100)
+        names = []
+        for artist_id, recordings in groups.items():
+            if not isinstance(recordings, list):
+                raise DiscoveryError("ListenBrainz: invalid similar artist recordings")
+            if recordings and not isinstance(recordings[0], dict):
+                raise DiscoveryError("ListenBrainz: invalid similar artist recording")
+            if artist_id != mbid and recordings:
+                name = recordings[0].get("similar_artist_name")
+                if isinstance(name, str) and name:
+                    names.append(name)
+        return names[:limit]
 
-    def artist_tags(self, artist):
-        d = self._get("artist.getTopTags", artist=artist)
-        return [t["name"].lower() for t in d.get("toptags", {}).get("tag", [])]
+    def artist_tags(self, mbid):
+        data = self.mb._get(f"artist/{mbid}", "id", inc="tags")
+        if data is None:
+            raise DiscoveryError(f"MusicBrainz: could not retrieve tags for {mbid}")
+        tags = data.get("tags", [])
+        if not isinstance(tags, list) or any(
+                not isinstance(tag, dict) or not isinstance(tag.get("count", 0), int)
+                for tag in tags):
+            raise DiscoveryError(f"MusicBrainz: invalid tags for {mbid}")
+        tags.sort(key=lambda tag: tag.get("count", 0), reverse=True)
+        return [tag["name"].lower() for tag in tags if tag.get("name")]
 
     def tag_top_artists(self, tag, limit=30):
-        d = self._get("tag.getTopArtists", tag=tag, limit=limit)
-        return [a["name"] for a in d.get("topartists", {}).get("artist", [])]
+        escaped = tag.replace("\\", "\\\\").replace('"', '\\"')
+        data = self.mb._get("artist", "artists", query=f'tag:"{escaped}"', limit=limit)
+        if data is None or not isinstance(data.get("artists"), list):
+            raise DiscoveryError(f"MusicBrainz: could not search artists for tag '{tag}'")
+        return [a["name"] for a in data["artists"]
+                if a.get("name") and a.get("id") != "89ad4ac3-39f7-470e-963a-56509c546377"]
 
 
 # ----------------------------------------------------------------------------
@@ -1114,23 +1168,18 @@ def load_exclude_set():
 
 
 def is_excluded_by_name(artist, exclude_set):
-    """Local, free, no API call. The only reliable defense for artists Last.fm
-    tags poorly or not at all (Parry Gripp, Ms Rachel)."""
+    """Local blocklist, including artists with missing or misleading tags."""
     return norm(artist) in exclude_set
 
 
-def is_kids_artist(state, lastfm, artist, exclude_set):
-    """Name blocklist first (free), then cached Last.fm tags (one API call ever,
-    persisted to SQLite so restarts don't re-query thousands of artists)."""
+def is_kids_artist(state, discovery, artist, mbid, exclude_set):
+    """Name blocklist first, then cached MusicBrainz tags."""
     if is_excluded_by_name(artist, exclude_set):
         return True
     tags = state.get_tags(artist)
     if tags is None:
-        tags = lastfm.artist_tags(artist)
-        # Only cache successful lookups: Last.fm 500s intermittently, and caching
-        # an error as "no tags" would permanently whitelist a kids artist.
-        if tags:
-            state.put_tags(artist, tags)
+        tags = discovery.artist_tags(mbid)
+        state.put_tags(artist, tags)
     return any(t in KIDS_TAGS for t in tags[:KIDS_TAG_DEPTH])
 
 
@@ -1403,7 +1452,7 @@ def free_gb(path):
 # ----------------------------------------------------------------------------
 # Core: expand seed graph, process candidates
 # ----------------------------------------------------------------------------
-def refresh_taste(state, secrets, lastfm, exclude_set, cfg):
+def refresh_taste(state, secrets, exclude_set, cfg):
     """Pull recency-weighted play counts from every source, enqueue weighted seeds.
 
     Three signals, each weighted by how much it says about current taste:
@@ -1423,11 +1472,7 @@ def refresh_taste(state, secrets, lastfm, exclude_set, cfg):
     for name in navidrome_all_artists(user, pw):
         weights.setdefault(name, 1.0)
 
-    # Only the free local blocklist here. Tag lookups are NOT done at refresh time:
-    # doing them for every artist meant ~1900 sequential Last.fm calls (~8 min) on
-    # every refresh and again on every restart. They now happen lazily in
-    # expand_one_artist -- one call per artist we actually try to expand, cached
-    # in SQLite forever.
+    # Tag lookups happen lazily as artists are expanded, not on every refresh.
     added = skipped = 0
     for name, w in weights.items():
         if is_excluded_by_name(name, exclude_set):
@@ -1440,35 +1485,50 @@ def refresh_taste(state, secrets, lastfm, exclude_set, cfg):
     state.set_meta("last_taste_refresh", int(time.time()))
 
 
-def expand_one_artist(state, lastfm, artist, weight, cfg, exclude_set):
+def expand_one_artist(state, discovery, artist, weight, cfg, exclude_set):
     """Generate album candidates for one artist: exploitation + a share of exploration.
 
     This is where the kids filter actually bites: seeding is cheap and unfiltered
     (beyond the name blocklist), but nothing becomes a download candidate without
     passing the tag check here first.
     """
-    if is_kids_artist(state, lastfm, artist, exclude_set):
+    if is_excluded_by_name(artist, exclude_set):
         log(f"  excluded (kids): {artist}")
         state.mark_expanded(artist)
         return 0
+    try:
+        mbid = discovery.resolve_artist(artist)
+        if is_kids_artist(state, discovery, artist, mbid, exclude_set):
+            log(f"  excluded (kids): {artist}")
+            state.mark_expanded(artist)
+            return 0
+        albums = discovery.top_albums(mbid, limit=8)
+        similar = discovery.similar(mbid, limit=25)
+        if not albums:
+            log(f"  discovery [{artist}]: no releases found")
+        if not similar:
+            log(f"  discovery [{artist}]: no similar artists found")
+        exploration = []
+        if cfg["EXPLORE_RATIO"] > 0:
+            for tag in (state.get_tags(artist) or [])[:2]:
+                if tag not in KIDS_TAGS:
+                    exploration.extend(discovery.tag_top_artists(
+                        tag, limit=int(15 * cfg["EXPLORE_RATIO"]) + 3))
+    except DiscoveryError as e:
+        log(f"  discovery failed [{artist}]: {e}; retrying in one hour")
+        state.defer_artist(artist)
+        return 0
+
     new = 0
-    # exploitation: this artist's own top albums + similar artists' top albums
-    for alb in lastfm.top_albums(artist, limit=8):
+    for alb in albums:
         if state.add_candidate(artist, alb, "album"):
             new += 1
-    for sim in lastfm.similar(artist, limit=25):
-        # cheap name check only; the tag check happens when sim is itself expanded
+    for sim in similar:
         if not is_excluded_by_name(sim, exclude_set):
-            state.upsert_artist(sim, weight=weight * 0.5)  # propagate taste weight
-
-    # exploration: from this artist's primary tags, pull artists we don't own
-    if cfg["EXPLORE_RATIO"] > 0:
-        for tag in (state.get_tags(artist) or [])[:2]:
-            if tag in KIDS_TAGS:
-                continue
-            for exp_artist in lastfm.tag_top_artists(tag, limit=int(15 * cfg["EXPLORE_RATIO"]) + 3):
-                if not is_excluded_by_name(exp_artist, exclude_set):
-                    state.upsert_artist(exp_artist, weight=weight * 0.2)
+            state.upsert_artist(sim, weight=weight * 0.5)
+    for exp_artist in exploration:
+        if not is_excluded_by_name(exp_artist, exclude_set):
+            state.upsert_artist(exp_artist, weight=weight * 0.2)
     state.mark_expanded(artist)
     return new
 
@@ -1704,9 +1764,10 @@ def main():
     log("Librarian starting")
     secrets = load_secrets()
     state = State()
-    lastfm = LastFM(secrets["LASTFM_API_KEY"])
+    state.prepare_discovery()
     mb = MusicBrainz(load_config_raw().get(
         "MB_USER_AGENT", "music-librarian/2.0 ( https://github.com/asherflynt/music-librarian )"))
+    discovery = Discovery(mb, mb.ua)
     sb = Soulbeet(secrets)
 
     if not secrets.get("TAUTULLI_API_KEY"):
@@ -1764,7 +1825,7 @@ def main():
         # refresh taste signal periodically
         last_refresh = int(state.get_meta("last_taste_refresh", "0"))
         if time.time() - last_refresh > cfg["TASTE_REFRESH_MIN"] * 60:
-            refresh_taste(state, secrets, lastfm, exclude_set, cfg)
+            refresh_taste(state, secrets, exclude_set, cfg)
 
         # sync favorited artists' discographies + notice new releases
         last_fav = int(state.get_meta("last_favorites_sync", "0"))
@@ -1774,14 +1835,14 @@ def main():
 
         # expand a few top-weighted artists into album candidates
         for artist, weight in state.unexpanded_artists(limit=5):
-            expand_one_artist(state, lastfm, artist, weight, cfg, exclude_set)
+            expand_one_artist(state, discovery, artist, weight, cfg, exclude_set)
 
         # process a wave of pending candidates concurrently
         batch = state.pending_candidates(limit=cfg["CONCURRENCY"] * 3)
         if not batch:
             busy.clear()
             log("No pending candidates; refreshing taste and expanding more")
-            refresh_taste(state, secrets, lastfm, exclude_set, cfg)
+            refresh_taste(state, secrets, exclude_set, cfg)
             time.sleep(10)
             continue
 

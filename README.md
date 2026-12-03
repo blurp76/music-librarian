@@ -3,26 +3,28 @@
 Self-hosted, taste-driven, resumable FLAC-preferred auto-fill for your Navidrome
 library. Runs as a Docker container on the Unraid box — no Claude Code / browser
 dependency. Seeds from what your household actually plays (Navidrome + Plex/Plexamp
-play counts, YouTube Music Takeout history), expands via Last.fm (taste-weighted +
-horizon), downloads through the existing Soulbeet API with a FLAC-preferred /
+play counts, YouTube Music Takeout history), expands via ListenBrainz and MusicBrainz
+(taste-weighted + horizon), downloads through the existing Soulbeet API with a FLAC-preferred /
 high-quality-lossy fallback ladder, keeps favorited artists' full discographies
 current via MusicBrainz, and can re-acquire lossy albums as FLAC on a schedule.
 State is in SQLite, so restarts resume exactly where they left off.
 
 > **Companion app, not a standalone downloader.** It drives an existing **Soulbeet**
 > instance and reads an existing **Navidrome** library — both must already be running.
-> A free **Last.fm** API key is required; **Tautulli** (for Plex/Plexamp plays) is optional.
+> No Last.fm key is required. **Tautulli** (for Plex/Plexamp plays) is optional.
 
 ## Install on Unraid (Community Applications)
 
 Search **Music Librarian** in the **Apps** tab and install. The template pulls a
 prebuilt image from `ghcr.io/asherflynt/music-librarian` — no building on the box.
+That upstream image may not include changes made in this fork; build this fork from
+source to run its ListenBrainz discovery.
 
 On first start the container **auto-seeds** an empty `/config` with `config.env`,
 `secrets.env`, `exclude.txt` and `favorites.txt`. Then:
 
 1. Edit **`/mnt/user/appdata/music-librarian/secrets.env`** and fill in
-   `LASTFM_API_KEY`, `SOULBEET_USER`, `SOULBEET_PASS` (your Navidrome/Soulbeet login).
+   `SOULBEET_USER` and `SOULBEET_PASS` (your Navidrome/Soulbeet login).
    Optionally add `TAUTULLI_API_KEY`. The container **waits** for these — it never
    crash-loops — and picks them up within a minute of saving, no restart needed.
 2. Set **`SOULBEET_URL`** and **`NAVIDROME_URL`** in the template to your host's LAN IP
@@ -56,7 +58,7 @@ favorites, new releases, the taste ranking, and every tunable setting.
 
 ```
 /mnt/user/appdata/librarian/
-  secrets.env      # LASTFM_API_KEY, SOULBEET_USER/PASS, TAUTULLI_API_KEY (you fill in)
+  secrets.env      # SOULBEET_USER/PASS, TAUTULLI_API_KEY (you fill in)
   config.env       # live-tunable settings               (edit in the UI or here)
   exclude.txt      # kids-music artist blocklist         (edit in the UI or here)
   favorites.txt    # full-discography artists            (edit in the UI or here)
@@ -358,15 +360,16 @@ A favorited artist gets their **entire discography** queued (at `FAVORITE_PRIORI
 ahead of the exploration crawl) and is re-checked every `FAVORITE_SYNC_HOURS` forever,
 so **new releases are picked up automatically**.
 
-**Why MusicBrainz and not Last.fm.** They answer different questions, and each is
-useless at the other's:
+**Discovery.** ListenBrainz provides popular release groups and similar artists;
+MusicBrainz provides artist tags and tag-based exploration. Recommendations and tags
+can differ from Last.fm, and obscure artists may have little or no data. When
+ListenBrainz has no popular releases for an artist, MusicBrainz albums and EPs are
+used instead. Requests send the artists and tags being expanded to these services.
 
-- **Last.fm → discovery.** `getSimilar` / `tag.getTopAlbums` answer *"who else might I
-  like"*. MusicBrainz has no similarity data at all, so Last.fm is **not** replaceable
-  here and remains the recommendation engine.
-- **MusicBrainz → discography.** Canonical release-groups with **release dates and
-  release types**. Last.fm's `getTopAlbums` returns *neither*, so it cannot detect a
-  new release or exclude a live bootleg — it is structurally unable to do this job.
+On the first run after upgrading, cached Last.fm tags are discarded and previously
+expanded artists are queued for discovery again. Existing candidates, statuses and
+downloads are preserved. Failed lookups are retried after one hour. Favorites continue
+to use MusicBrainz release groups, dates and types for discography tracking.
 
 Release-type filtering matters more than it sounds. Glass Animals has **75**
 release-groups; only **7** are real albums/EPs:
