@@ -1052,12 +1052,17 @@ class DiscoveryError(Exception):
     pass
 
 
+class ListenBrainzUnauthorized(DiscoveryError):
+    pass
+
+
 class Discovery:
     BASE = "https://api.listenbrainz.org/1"
 
-    def __init__(self, musicbrainz, user_agent):
+    def __init__(self, musicbrainz, user_agent, token=None):
         self.mb = musicbrainz
         self.ua = user_agent
+        self.token = token
         self.lock = threading.Lock()
         self.last = 0
 
@@ -1067,12 +1072,17 @@ class Discovery:
             if dt < 0.5:
                 time.sleep(0.5 - dt)
             self.last = time.time()
+        headers = {"User-Agent": self.ua}
+        if self.token:
+            headers["Authorization"] = f"Token {self.token}"
         try:
             r = requests.get(f"{self.BASE}/{path}", params=params, timeout=90,
-                             headers={"User-Agent": self.ua})
+                             headers=headers)
             if r.status_code == 204:
                 log(f"ListenBrainz {path}: no data")
                 return expected()
+            if r.status_code == 401:
+                raise ListenBrainzUnauthorized(f"ListenBrainz {path}: authorization required")
             r.raise_for_status()
             data = r.json()
         except (requests.RequestException, ValueError) as e:
@@ -1088,15 +1098,26 @@ class Discovery:
         return mbid
 
     def top_albums(self, mbid, limit=10):
-        rows = self._listenbrainz(
-            f"popularity/top-release-groups-for-artist/{mbid}", list)
+        try:
+            rows = self._listenbrainz(
+                f"popularity/top-release-groups-for-artist/{mbid}", list)
+        except ListenBrainzUnauthorized:
+            log("ListenBrainz popularity: missing or invalid token; using MusicBrainz "
+                "discography (set LISTENBRAINZ_TOKEN for popularity ranking)")
+            rows = []
+        else:
+            if not rows:
+                log(f"ListenBrainz: no popular releases for {mbid}; "
+                    "using MusicBrainz discography")
         if not rows:
-            log(f"ListenBrainz: no popular releases for {mbid}; using MusicBrainz discography")
             releases = self.mb.release_groups(mbid)
             if releases is None:
                 raise DiscoveryError(f"MusicBrainz: could not retrieve releases for {mbid}")
-            rows = [{"release_group": {"name": r.get("title")}} for r in releases
-                    if r.get("title") and r.get("primary-type") in ("Album", "EP")]
+            releases = [r for r in releases
+                        if r.get("title") and r.get("primary-type") in ("Album", "EP")
+                        and not r.get("secondary-types")]
+            releases.sort(key=lambda r: r["primary-type"] != "Album")
+            rows = [{"release_group": {"name": r["title"]}} for r in releases]
         names = []
         seen = set()
         for row in rows:
@@ -1767,7 +1788,7 @@ def main():
     state.prepare_discovery()
     mb = MusicBrainz(load_config_raw().get(
         "MB_USER_AGENT", "music-librarian/2.0 ( https://github.com/asherflynt/music-librarian )"))
-    discovery = Discovery(mb, mb.ua)
+    discovery = Discovery(mb, mb.ua, secrets.get("LISTENBRAINZ_TOKEN"))
     sb = Soulbeet(secrets)
 
     if not secrets.get("TAUTULLI_API_KEY"):

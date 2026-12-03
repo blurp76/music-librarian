@@ -27,6 +27,9 @@ On first start the container **auto-seeds** an empty `/config` with `config.env`
    `SOULBEET_USER` and `SOULBEET_PASS` (your Navidrome/Soulbeet login).
    Optionally add `TAUTULLI_API_KEY`. The container **waits** for these — it never
    crash-loops — and picks them up within a minute of saving, no restart needed.
+   To use ListenBrainz's popularity-ranked albums, optionally add
+   `LISTENBRAINZ_TOKEN` from your [ListenBrainz settings](https://listenbrainz.org/settings/).
+   Restart the container after changing this token.
 2. Set **`SOULBEET_URL`** and **`NAVIDROME_URL`** in the template to your host's LAN IP
    and their ports (on bridge networking, *not* `localhost`).
 3. Point the **Music library** / **Free-space pool** / **Staging pool** mounts at the
@@ -58,7 +61,7 @@ favorites, new releases, the taste ranking, and every tunable setting.
 
 ```
 /mnt/user/appdata/librarian/
-  secrets.env      # SOULBEET_USER/PASS, TAUTULLI_API_KEY (you fill in)
+  secrets.env      # SOULBEET_USER/PASS, optional TAUTULLI_API_KEY and LISTENBRAINZ_TOKEN
   config.env       # live-tunable settings               (edit in the UI or here)
   exclude.txt      # kids-music artist blocklist         (edit in the UI or here)
   favorites.txt    # full-discography artists            (edit in the UI or here)
@@ -363,8 +366,13 @@ so **new releases are picked up automatically**.
 **Discovery.** ListenBrainz provides popular release groups and similar artists;
 MusicBrainz provides artist tags and tag-based exploration. Recommendations and tags
 can differ from Last.fm, and obscure artists may have little or no data. When
-ListenBrainz has no popular releases for an artist, MusicBrainz albums and EPs are
-used instead. Requests send the artists and tags being expanded to these services.
+ListenBrainz has no popular releases for an artist or its popularity endpoint rejects
+the optional `LISTENBRAINZ_TOKEN`, MusicBrainz albums and EPs are used instead without
+popularity ranking. This fallback excludes release groups with secondary types such as
+live releases or compilations, and lists albums before EPs. The token can be found in
+your ListenBrainz account settings;
+add it to `secrets.env` and restart the container to enable popularity ranking.
+Requests send the artists and tags being expanded to these services.
 
 On the first run after upgrading, cached Last.fm tags are discarded and previously
 expanded artists are queued for discovery again. Existing candidates, statuses and

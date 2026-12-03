@@ -4,6 +4,10 @@
 
 ### Discovery
 
+- Fall back to MusicBrainz albums and EPs when ListenBrainz's popularity
+  endpoint requires authentication, prioritizing albums and excluding live
+  releases and compilations. Optionally set `LISTENBRAINZ_TOKEN` to restore
+  popularity-ranked albums.
 - Replaced Last.fm discovery with ListenBrainz for popular albums and similar
   artists, and MusicBrainz for artist tags and tag-based exploration. A Last.fm
   API key is no longer required.

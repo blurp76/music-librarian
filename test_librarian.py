@@ -134,12 +134,43 @@ class DiscoveryTests(unittest.TestCase):
     def test_missing_listenbrainz_popularity_uses_musicbrainz_albums(self):
         mb = mock.Mock()
         mb.release_groups.return_value = [
-            {"title": "Album", "primary-type": "Album"},
+            {"title": "EP", "primary-type": "EP"},
+            {"title": "Live", "primary-type": "Album", "secondary-types": ["Live"]},
+            {"title": "Album", "primary-type": "Album", "secondary-types": []},
             {"title": "Single", "primary-type": "Single"},
         ]
         discovery = librarian.Discovery(mb, "music-librarian-test")
         with mock.patch.object(discovery, "_listenbrainz", return_value=[]):
-            self.assertEqual(discovery.top_albums("artist-id"), ["Album"])
+            self.assertEqual(discovery.top_albums("artist-id"), ["Album", "EP"])
+
+    def test_unauthorized_popularity_uses_musicbrainz_and_sends_optional_token(self):
+        for token in (None, "example-token"):
+            with self.subTest(token=token):
+                mb = mock.Mock()
+                mb.release_groups.return_value = [{"title": "Album", "primary-type": "Album"}]
+                response = librarian.requests.Response()
+                response.status_code = 401
+                discovery = librarian.Discovery(mb, "music-librarian-test", token)
+                with mock.patch.object(librarian.requests, "get", return_value=response) as get, \
+                        mock.patch.object(librarian, "log") as log:
+                    self.assertEqual(discovery.top_albums("artist-id"), ["Album"])
+
+                headers = get.call_args.kwargs["headers"]
+                if token:
+                    self.assertEqual(headers["Authorization"], "Token example-token")
+                else:
+                    self.assertNotIn("Authorization", headers)
+                self.assertIn("using MusicBrainz", str(log.call_args_list))
+                self.assertNotIn("example-token", str(log.call_args_list))
+
+    def test_other_listenbrainz_errors_remain_retryable(self):
+        response = librarian.requests.Response()
+        response.status_code = 500
+        discovery = librarian.Discovery(mock.Mock(), "music-librarian-test")
+        with mock.patch.object(librarian.requests, "get", return_value=response):
+            with self.assertRaises(librarian.DiscoveryError):
+                discovery.top_albums("artist-id")
+        discovery.mb.release_groups.assert_not_called()
 
     def test_listenbrainz_invalid_payload_is_reported_as_failure(self):
         response = mock.Mock(status_code=200)
